@@ -1,0 +1,433 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>STACKA!</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%;
+    overflow: hidden;
+    background: #1a1a2e;
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  canvas { display: block; width: 100%; height: 100%; }
+  #ui {
+    position: fixed; inset: 0;
+    display: flex; flex-direction: column;
+    align-items: center;
+    pointer-events: none;
+    color: #fff;
+  }
+  #score {
+    margin-top: max(env(safe-area-inset-top), 24px);
+    font-size: 64px;
+    font-weight: 800;
+    text-shadow: 0 4px 16px rgba(0,0,0,.35);
+    transition: transform .1s;
+  }
+  #score.pop { transform: scale(1.25); }
+  #combo {
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: 2px;
+    opacity: 0;
+    transition: opacity .2s;
+    text-shadow: 0 2px 8px rgba(0,0,0,.4);
+  }
+  #combo.show { opacity: 1; }
+  #overlay {
+    position: absolute; inset: 0;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    gap: 12px;
+    background: rgba(10,10,25,.55);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+    opacity: 1;
+    transition: opacity .3s;
+  }
+  #overlay.hidden { opacity: 0; pointer-events: none; }
+  #title {
+    font-size: 56px;
+    font-weight: 900;
+    letter-spacing: 4px;
+    background: linear-gradient(135deg, #ff6b9d, #ffc371, #4ecdc4);
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    filter: drop-shadow(0 4px 12px rgba(0,0,0,.5));
+  }
+  #subtitle { font-size: 18px; opacity: .9; font-weight: 600; }
+  #best { font-size: 15px; opacity: .7; }
+  #finalScore { font-size: 22px; font-weight: 700; display: none; }
+  .newRecord {
+    color: #ffd166 !important;
+    animation: blink 0.8s infinite alternate;
+  }
+  @keyframes blink { from { opacity: .6; } to { opacity: 1; } }
+  #hint {
+    margin-top: 24px;
+    font-size: 16px;
+    opacity: .8;
+    animation: pulse 1.4s infinite ease-in-out;
+  }
+  @keyframes pulse { 0%,100% { opacity: .4; } 50% { opacity: .95; } }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="ui">
+  <div id="score">0</div>
+  <div id="combo"></div>
+  <div id="overlay">
+    <div id="title">STACKA!</div>
+    <div id="finalScore"></div>
+    <div id="subtitle">Tryck för att släppa blocket</div>
+    <div id="best"></div>
+    <div id="hint">▼ Tryck var som helst ▼</div>
+  </div>
+</div>
+<script>
+(() => {
+  "use strict";
+
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  const scoreEl = document.getElementById("score");
+  const comboEl = document.getElementById("combo");
+  const overlayEl = document.getElementById("overlay");
+  const titleEl = document.getElementById("title");
+  const subtitleEl = document.getElementById("subtitle");
+  const bestEl = document.getElementById("best");
+  const finalEl = document.getElementById("finalScore");
+
+  let W = 0, H = 0, DPR = 1;
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = W * DPR;
+    canvas.height = H * DPR;
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  window.addEventListener("resize", resize);
+  resize();
+
+  // ---- Ljud (WebAudio, inga filer behövs) ----
+  let audioCtx = null;
+  function beep(freq, dur, type, vol) {
+    try {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === "suspended") audioCtx.resume();
+      const o = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      o.type = type || "sine";
+      o.frequency.value = freq;
+      g.gain.setValueAtTime(vol || 0.15, audioCtx.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+      o.connect(g).connect(audioCtx.destination);
+      o.start();
+      o.stop(audioCtx.currentTime + dur);
+    } catch (e) { /* ljud är inte kritiskt */ }
+  }
+
+  // ---- Speltillstånd ----
+  const BLOCK_H = 42;
+  const PERFECT_TOL = 7;
+  const BEST_KEY = "stacka_best";
+
+  let state = "menu";        // menu | playing | over
+  let stack = [];            // lagda block: {x, w, y, hue}
+  let mover = null;          // rörligt block: {x, w, y, dir, speed, hue}
+  let debris = [];           // avkapade bitar som faller
+  let particles = [];
+  let score = 0;
+  let combo = 0;
+  let best = +(localStorage.getItem(BEST_KEY) || 0);
+  let cameraY = 0;           // hur långt "ner" världen skjutits
+  let targetCameraY = 0;
+  let shake = 0;
+  let hueBase = Math.random() * 360;
+  let overTimer = 0;
+
+  bestEl.textContent = best > 0 ? "Rekord: " + best : "";
+
+  function baseWidth() { return Math.min(W * 0.62, 340); }
+
+  function reset() {
+    stack = [];
+    debris = [];
+    particles = [];
+    score = 0;
+    combo = 0;
+    cameraY = 0;
+    targetCameraY = 0;
+    shake = 0;
+    hueBase = Math.random() * 360;
+    scoreEl.textContent = "0";
+    comboEl.classList.remove("show");
+    const w = baseWidth();
+    // grundplattan
+    stack.push({ x: (W - w) / 2, w: w, y: 0, hue: hueBase });
+    spawnMover();
+  }
+
+  function towerTopY() { return stack.length * BLOCK_H; } // höjd över marken
+
+  function spawnMover() {
+    const prev = stack[stack.length - 1];
+    const fromLeft = stack.length % 2 === 1;
+    const speed = (W * 0.45 + Math.min(score, 40) * W * 0.012) / 1000; // px per ms
+    mover = {
+      w: prev.w,
+      x: fromLeft ? -prev.w : W,
+      y: towerTopY(),
+      dir: fromLeft ? 1 : -1,
+      speed: speed,
+      hue: hueBase + stack.length * 9
+    };
+  }
+
+  function blockColor(hue, light) {
+    return "hsl(" + (hue % 360) + ", 70%, " + light + "%)";
+  }
+
+  function addParticles(cx, cy, hue, n, force) {
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const s = (0.05 + Math.random() * 0.25) * (force || 1);
+      particles.push({
+        x: cx, y: cy,
+        vx: Math.cos(a) * s, vy: Math.sin(a) * s - 0.1,
+        life: 1, hue: hue
+      });
+    }
+  }
+
+  function place() {
+    const prev = stack[stack.length - 1];
+    const left = Math.max(mover.x, prev.x);
+    const right = Math.min(mover.x + mover.w, prev.x + prev.w);
+    const overlap = right - left;
+
+    if (overlap <= 0) {
+      // hela blocket missade -> game over
+      debris.push({ x: mover.x, y: mover.y, w: mover.w, vy: -0.15, vx: mover.dir * 0.1, rot: 0, vr: mover.dir * 0.003, hue: mover.hue });
+      mover = null;
+      gameOver();
+      return;
+    }
+
+    const offset = mover.x - prev.x;
+    const isPerfect = Math.abs(offset) <= PERFECT_TOL;
+
+    let newX = left, newW = overlap;
+    if (isPerfect) {
+      newX = prev.x;
+      newW = prev.w;
+      combo++;
+      // bonus: efter 4 perfekta i rad växer tornet tillbaka lite
+      if (combo >= 4) newW = Math.min(prev.w + 10, baseWidth());
+      comboEl.textContent = "PERFEKT ×" + combo + "!";
+      comboEl.classList.add("show");
+      const cy = screenY(mover.y) - BLOCK_H / 2;
+      addParticles(newX, cy, mover.hue, 8, 1.4);
+      addParticles(newX + newW, cy, mover.hue, 8, 1.4);
+      beep(440 + Math.min(combo, 12) * 80, 0.18, "sine", 0.2);
+    } else {
+      combo = 0;
+      comboEl.classList.remove("show");
+      // kapa av utstickande bit
+      const cutX = offset > 0 ? right : mover.x;
+      const cutW = mover.w - overlap;
+      debris.push({ x: cutX, y: mover.y, w: cutW, vy: -0.1, vx: (offset > 0 ? 1 : -1) * 0.08, rot: 0, vr: (offset > 0 ? 1 : -1) * 0.004, hue: mover.hue });
+      beep(220 + Math.random() * 60, 0.08, "triangle", 0.12);
+    }
+
+    stack.push({ x: newX, w: newW, y: mover.y, hue: mover.hue });
+    score++;
+    scoreEl.textContent = score;
+    scoreEl.classList.add("pop");
+    setTimeout(() => scoreEl.classList.remove("pop"), 110);
+
+    // flytta kameran så tornets topp hålls i nedre tredjedelen
+    targetCameraY = Math.max(0, towerTopY() - H * 0.42);
+
+    spawnMover();
+  }
+
+  function gameOver() {
+    state = "over";
+    overTimer = performance.now();
+    shake = 14;
+    beep(140, 0.4, "sawtooth", 0.2);
+    const isRecord = score > best;
+    if (isRecord) {
+      best = score;
+      localStorage.setItem(BEST_KEY, best);
+    }
+    titleEl.textContent = "GAME OVER";
+    finalEl.style.display = "block";
+    finalEl.textContent = "Du fick " + score + " poäng";
+    finalEl.classList.toggle("newRecord", isRecord);
+    if (isRecord) finalEl.textContent += " — NYTT REKORD! 🏆";
+    subtitleEl.textContent = "Tryck för att spela igen";
+    bestEl.textContent = "Rekord: " + best;
+    scoreEl.textContent = "";
+    setTimeout(() => overlayEl.classList.remove("hidden"), 500);
+  }
+
+  function startGame() {
+    reset();
+    state = "playing";
+    titleEl.textContent = "STACKA!";
+    finalEl.style.display = "none";
+    overlayEl.classList.add("hidden");
+    beep(520, 0.1, "sine", 0.12);
+  }
+
+  // världs-y (höjd över mark) -> skärm-y
+  function screenY(yWorld) {
+    return H - 30 - yWorld + cameraY;
+  }
+
+  function tap() {
+    if (state === "menu") { startGame(); return; }
+    if (state === "playing") { if (mover) place(); return; }
+    if (state === "over") {
+      // liten fördröjning så man inte råkar starta om direkt
+      if (performance.now() - overTimer > 600) startGame();
+    }
+  }
+  window.addEventListener("pointerdown", tap);
+  window.addEventListener("keydown", (e) => { if (e.code === "Space") tap(); });
+
+  // ---- Rendering ----
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(now - last, 50);
+    last = now;
+
+    // kamera glider mjukt
+    cameraY += (targetCameraY - cameraY) * Math.min(1, dt * 0.006);
+    if (shake > 0) shake = Math.max(0, shake - dt * 0.03);
+
+    // bakgrund: gradient som skiftar med höjden
+    const topHue = (hueBase + score * 3) % 360;
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, "hsl(" + topHue + ", 45%, 16%)");
+    g.addColorStop(1, "hsl(" + ((topHue + 60) % 360) + ", 40%, 9%)");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.save();
+    if (shake > 0) {
+      ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
+    }
+
+    // stjärnor i bakgrunden (deterministiska, rör sig med kameran)
+    ctx.fillStyle = "rgba(255,255,255,.5)";
+    for (let i = 0; i < 40; i++) {
+      const sx = (i * 73) % W;
+      const sy = ((i * 191 + cameraY * 0.3) % (H + 40)) - 20;
+      const r = (i % 3 === 0) ? 1.6 : 1;
+      ctx.fillRect(sx, sy, r, r);
+    }
+
+    // marken
+    const groundY = screenY(0);
+    if (groundY < H + 50) {
+      ctx.fillStyle = "rgba(0,0,0,.35)";
+      ctx.fillRect(0, groundY, W, H - groundY + 50);
+    }
+
+    // tornet
+    for (let i = 0; i < stack.length; i++) {
+      const b = stack[i];
+      const sy = screenY(b.y) - BLOCK_H;
+      if (sy > H + BLOCK_H || sy < -BLOCK_H * 2) continue;
+      drawBlock(b.x, sy, b.w, b.hue);
+    }
+
+    // rörligt block
+    if (state === "playing" && mover) {
+      mover.x += mover.dir * mover.speed * dt;
+      const margin = -mover.w * 0.25;
+      if (mover.dir > 0 && mover.x > W - mover.w - margin) { mover.x = W - mover.w - margin; mover.dir = -1; }
+      if (mover.dir < 0 && mover.x < margin) { mover.x = margin; mover.dir = 1; }
+      const sy = screenY(mover.y) - BLOCK_H;
+      drawBlock(mover.x, sy, mover.w, mover.hue);
+      // riktlinjer från förra blocket
+      const prev = stack[stack.length - 1];
+      ctx.strokeStyle = "rgba(255,255,255,.18)";
+      ctx.setLineDash([4, 6]);
+      ctx.beginPath();
+      ctx.moveTo(prev.x, 0); ctx.lineTo(prev.x, sy + BLOCK_H);
+      ctx.moveTo(prev.x + prev.w, 0); ctx.lineTo(prev.x + prev.w, sy + BLOCK_H);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // fallande bitar
+    for (let i = debris.length - 1; i >= 0; i--) {
+      const d = debris[i];
+      d.vy += dt * 0.0012;
+      d.y -= d.vy * dt;   // y är höjd över marken, så fall = minska
+      d.x += d.vx * dt;
+      d.rot += d.vr * dt;
+      const sy = screenY(d.y) - BLOCK_H;
+      if (sy > H + 100) { debris.splice(i, 1); continue; }
+      ctx.save();
+      ctx.translate(d.x + d.w / 2, sy + BLOCK_H / 2);
+      ctx.rotate(d.rot);
+      ctx.globalAlpha = 0.9;
+      ctx.fillStyle = blockColor(d.hue, 55);
+      ctx.fillRect(-d.w / 2, -BLOCK_H / 2, d.w, BLOCK_H);
+      ctx.restore();
+    }
+
+    // partiklar
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += dt * 0.0005;
+      p.life -= dt * 0.0022;
+      if (p.life <= 0) { particles.splice(i, 1); continue; }
+      ctx.globalAlpha = p.life;
+      ctx.fillStyle = blockColor(p.hue, 75);
+      ctx.fillRect(p.x - 2, p.y - 2, 4, 4);
+      ctx.globalAlpha = 1;
+    }
+
+    ctx.restore();
+    requestAnimationFrame(frame);
+  }
+
+  function drawBlock(x, y, w, hue) {
+    // skugga
+    ctx.fillStyle = "rgba(0,0,0,.25)";
+    ctx.fillRect(x + 3, y + 4, w, BLOCK_H);
+    // kropp
+    ctx.fillStyle = blockColor(hue, 58);
+    ctx.fillRect(x, y, w, BLOCK_H);
+    // topp-highlight
+    ctx.fillStyle = blockColor(hue, 70);
+    ctx.fillRect(x, y, w, 6);
+    // sid-skugga
+    ctx.fillStyle = "rgba(0,0,0,.18)";
+    ctx.fillRect(x + w - 5, y, 5, BLOCK_H);
+  }
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
